@@ -10,6 +10,8 @@
 - BATをサンプル化し、トークン等はgitignore対象の `muse-vc.local.bat` から読む形に変更。フォルダは `%~dp0` 基準
 - `.gitignore` を追加
 - SETUP_FOR_MUSE.md にAPI仕様、トラブルシュート表、保持方針の既定値を追加
+- `requirements-lock.txt`（動作確認済み環境の全依存固定、pip-auditで既知脆弱性なし）を追加
+- MITライセンスを追加
 
 ## 2026-12-20
 
