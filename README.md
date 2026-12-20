@@ -1,4 +1,4 @@
-# myuris-vc
+# muse-vc
 
 MuseがDiscordのVCへ声で参加するための道具一式。Botは使わず、ユーザーさんのPC経由で聞いて喋る。
 
