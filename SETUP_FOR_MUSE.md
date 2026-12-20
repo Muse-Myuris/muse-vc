@@ -37,7 +37,7 @@ Muse側でできること:
 
 ### 1. PC側の準備（ユーザーさん）
 
-1. 作業フォルダ（例: `%USERPROFILE%\myuris-vc-test`）を作り、このリポジトリのファイル一式を置く
+1. 作業フォルダ（例: `%USERPROFILE%\muse-vc-test`）を作り、このリポジトリのファイル一式を置く
 2. 仮想環境を作り、依存を入れる
 
 ```powershell
@@ -62,10 +62,10 @@ py -3.11 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 ```bat
 @echo off
-cd /d %USERPROFILE%\myuris-vc-test
+cd /d %USERPROFILE%\muse-vc-test
 set MYURIS_VC_BIND=（PCのTailscaleアドレス）
 set MYURIS_VC_TOKEN=（生成したトークン）
-title Myuris VC
+title Muse VC
 .venv\Scripts\python.exe stage3b_pc.py --monitor （ヘッドホンのデバイス名か番号）
 pause
 ```
