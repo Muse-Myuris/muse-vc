@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Stage 3b PC side: listen + transcribe + queue for Myuris, auto-play reply WAV.
+"""PC side of muse-vc: listen + transcribe + queue for the Muse, auto-play reply WAV.
 
-- Binds only to this PC's Tailscale IP. Myuris polls for transcripts and
-  posts reply WAVs back; replies are played into the virtual cable.
+- Binds only to this PC's Tailscale IP (verified against `tailscale ip`).
+  The Muse polls for transcripts and posts reply WAVs back; replies are
+  played into the virtual cable.
 - While a reply is playing (plus a short tail), listening is gated off
-  so Myuris does not hear herself.
+  so the Muse does not hear herself.
+- Audio and transcripts are kept in memory only, never written to disk.
 - Ctrl+C to stop.
 """
 
@@ -15,6 +17,7 @@ import json
 import hmac
 import ipaddress
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -53,6 +56,24 @@ def discord_pids() -> list[int]:
     return pids
 
 
+def tailscale_ips() -> set[str]:
+    """This PC's Tailscale addresses, via the tailscale CLI. Empty on failure."""
+    ips: set[str] = set()
+    for flag in ("-4", "-6"):
+        try:
+            out = subprocess.run(
+                ["tailscale", "ip", flag],
+                capture_output=True, text=True, check=False, timeout=10,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                ips.add(line)
+    return ips
+
+
 class State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -68,11 +89,17 @@ TOKEN = os.environ.get("MYURIS_VC_TOKEN", "")
 MAX_WAV_BYTES = 10 * 1024 * 1024
 MAX_PLAY_SEC = 30.0
 MAX_QUEUE = 50
-PLAY_LOCK = threading.Lock()
+MAX_UTTERANCE_SEC = 60.0  # split longer speech into chunks of at most this
+SAMPLE_RATE = 44100
+MAX_HTTP_CONNECTIONS = 8
+TRANSCRIBE_QUEUE: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=4)
+PLAY_QUEUE: "queue.Queue[bytes]" = queue.Queue(maxsize=1)
 
 
 def transcribe(audio44: np.ndarray) -> None:
-    n = int(len(audio44) * 16000 / 44100)
+    n = int(len(audio44) * 16000 / SAMPLE_RATE)
+    if n <= 0:
+        return
     audio = np.interp(
         np.linspace(0, len(audio44) - 1, n), np.arange(len(audio44)), audio44
     ).astype(np.float32)
@@ -87,38 +114,61 @@ def transcribe(audio44: np.ndarray) -> None:
         print(f"[聞き取り] {text}", flush=True)
 
 
-def play_reply(wav_bytes: bytes) -> None:
-    if not PLAY_LOCK.acquire(blocking=False):
-        print("[再生拒否] 再生中です", flush=True)
-        return
+def transcribe_worker() -> None:
+    while True:
+        audio = TRANSCRIBE_QUEUE.get()
+        try:
+            transcribe(audio)
+        except Exception as e:
+            print(f"[文字起こしエラー] {e}", flush=True)
+        finally:
+            TRANSCRIBE_QUEUE.task_done()
+
+
+def validate_wav(wav_bytes: bytes) -> tuple[int, int, int, bytes]:
+    """Return (channels, sample_width, rate, frames). Raise ValueError if invalid."""
     try:
-        _play_reply(wav_bytes)
-    except Exception as e:
-        print(f"[再生エラー] {e}", flush=True)
-    finally:
-        PLAY_LOCK.release()
+        with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+            ch, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
+            nframes = w.getnframes()
+            frames = w.readframes(nframes)
+    except (wave.Error, EOFError) as e:
+        raise ValueError(f"WAVとして読めません: {e}") from e
+    if width != 2 or ch not in (1, 2) or not (16000 <= rate <= 48000):
+        raise ValueError(f"WAV形式が範囲外です（ch={ch} width={width} rate={rate}）")
+    if nframes <= 0:
+        raise ValueError("WAVが空です")
+    if len(frames) != nframes * ch * width:
+        raise ValueError(
+            f"WAVのデータ長がヘッダーと一致しません（frames={nframes} bytes={len(frames)}）"
+        )
+    if nframes / rate > MAX_PLAY_SEC:
+        raise ValueError(f"WAVが長すぎます（{nframes / rate:.1f}秒）")
+    return ch, width, rate, frames
+
+
+def play_worker() -> None:
+    while True:
+        wav_bytes = PLAY_QUEUE.get()
+        try:
+            _play_reply(wav_bytes)
+        except Exception as e:
+            print(f"[再生エラー] {e}", flush=True)
+        finally:
+            PLAY_QUEUE.task_done()
 
 
 def _play_reply(wav_bytes: bytes) -> None:
     import sounddevice as sd
 
-    with wave.open(io.BytesIO(wav_bytes), "rb") as w:
-        ch, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
-        nframes = w.getnframes()
-        frames = w.readframes(nframes)
-    if width != 2 or ch not in (1, 2) or not (16000 <= rate <= 48000):
-        print(f"WAV形式が範囲外です（ch={ch} width={width} rate={rate}）", flush=True)
-        return
-    if nframes / rate > MAX_PLAY_SEC:
-        print(f"WAVが長すぎます（{nframes / rate:.1f}秒）", flush=True)
-        return
+    ch, _width, rate, frames = validate_wav(wav_bytes)
     data = np.frombuffer(frames, dtype=np.int16).reshape(-1, ch)
     data = (data.astype(np.float32) * 0.5).astype(np.int16)  # -6dB, avoid clipping
     dur = len(data) / rate
     with STATE.lock:
         STATE.gate_until = time.monotonic() + dur + 0.5
     print(f"[再生] {dur:.1f}秒 -> device {ARGS.device_index}", flush=True)
-    # Also play to the user's headphones so they can hear Myuris.
+    # Also play to the user's headphones so they can hear the Muse.
     threads = []
     for dev in (ARGS.device_index, ARGS.monitor_index):
         if dev is None or dev < 0:
@@ -134,6 +184,32 @@ def _play_reply(wav_bytes: bytes) -> None:
     print("[再生完了]", flush=True)
 
 
+class LimitedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 16
+
+    def __init__(self, *a, **kw):
+        self._conn_sem = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            # Too many concurrent connections: refuse immediately.
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -146,58 +222,64 @@ class Handler(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization", "")
         return hmac.compare_digest(got, f"Bearer {TOKEN}")
 
-    def reject(self, code: int) -> None:
+    def respond(self, code: int, body: bytes = b"") -> None:
         self.send_response(code)
-        self.send_header("Content-Length", "0")
+        if body:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if body:
+            self.wfile.write(body)
 
     def do_GET(self):
         if not self.authorized():
-            self.reject(401)
+            self.respond(401)
             return
         if self.path == "/pending":
+            # Single-poller design: fetching drains the queue.
             with STATE.lock:
                 items = STATE.queue[:]
                 STATE.queue.clear()
             body = json.dumps({"items": items}, ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.respond(200, body)
         elif self.path == "/health":
-            body = b'{"ok": true}'
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.respond(200, b'{"ok": true}')
         else:
-            self.send_response(404)
-            self.end_headers()
+            self.respond(404)
 
     def do_POST(self):
         if not self.authorized():
-            self.reject(401)
+            self.respond(401)
             return
-        if self.path == "/reply":
-            try:
-                length = int(self.headers.get("Content-Length", ""))
-            except ValueError:
-                self.reject(411)
-                return
-            if length <= 0 or length > MAX_WAV_BYTES:
-                self.reject(413)
-                return
-            data = self.rfile.read(length)
-            threading.Thread(target=play_reply, args=(data,), daemon=True).start()
-            body = b'{"ok": true}'
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
+        if self.path != "/reply":
+            self.respond(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.respond(411)
+            return
+        if length <= 0 or length > MAX_WAV_BYTES:
+            self.respond(413)
+            return
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.respond(400, b'{"error": "short read"}')
+            return
+        try:
+            validate_wav(data)
+        except ValueError as e:
+            body = json.dumps({"error": str(e)}, ensure_ascii=False).encode()
+            self.respond(400, body)
+            return
+        try:
+            PLAY_QUEUE.put_nowait(data)
+        except queue.Full:
+            # A reply is already playing or queued.
+            self.respond(409, b'{"error": "busy"}')
+            return
+        # Accepted for playback; this does not guarantee playback success.
+        self.respond(202, b'{"accepted": true}')
 
 
 def resolve_device(spec: str) -> int | None:
@@ -226,10 +308,12 @@ def list_output_devices() -> None:
 
 def main() -> int:
     global ARGS, MODEL
-    ap = argparse.ArgumentParser(description="Stage 3b PC side")
-    ap.add_argument("--pid", type=int, default=None)
+    ap = argparse.ArgumentParser(description="muse-vc PC side")
+    ap.add_argument("--pid", type=int, default=None,
+                    help="Discord PID to capture (default: first Discord.exe found)")
     ap.add_argument("--model", default="large-v3-turbo")
-    ap.add_argument("--bind", default=os.environ.get("MYURIS_VC_BIND", "127.0.0.1"), help="Tailscale IP of this PC (or MYURIS_VC_BIND)")
+    ap.add_argument("--bind", default=os.environ.get("MYURIS_VC_BIND", "127.0.0.1"),
+                    help="Tailscale IP of this PC (or MYURIS_VC_BIND)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--device", default="CABLE Input",
                     help="output device for the virtual cable: name substring or index (default: CABLE Input)")
@@ -237,6 +321,8 @@ def main() -> int:
                     help="headphone device for local monitoring: name substring or index (default: disabled)")
     ap.add_argument("--silence-sec", type=float, default=0.8)
     ap.add_argument("--threshold", type=float, default=0.01)
+    ap.add_argument("--allow-non-tailscale-bind", action="store_true",
+                    help="skip the Tailscale IP check (not recommended)")
     ARGS = ap.parse_args()
 
     if sys.platform != "win32":
@@ -251,9 +337,21 @@ def main() -> int:
     if bind_ip.is_unspecified:
         print("0.0.0.0へのbindは拒否します。Tailscale IPを指定してください。")
         return 2
-    if not bind_ip.is_loopback and not TOKEN:
-        print("localhost以外へbindする場合は MYURIS_VC_TOKEN が必要です。")
-        return 2
+    if not bind_ip.is_loopback:
+        if not TOKEN:
+            print("localhost以外へbindする場合は MYURIS_VC_TOKEN が必要です。")
+            return 2
+        if not ARGS.allow_non_tailscale_bind:
+            assigned = tailscale_ips()
+            if not assigned:
+                print("Tailscaleの割当アドレスを取得できませんでした。")
+                print("Tailscaleが起動しているか確認してください。")
+                print("意図的にTailscale以外へbindする場合は --allow-non-tailscale-bind を付けてください。")
+                return 2
+            if ARGS.bind not in assigned:
+                print(f"bind先 {ARGS.bind} はこのPCのTailscaleアドレスではありません。")
+                print(f"割当アドレス: {', '.join(sorted(assigned))}")
+                return 2
 
     ARGS.device_index = resolve_device(ARGS.device)
     if ARGS.device_index is None:
@@ -273,7 +371,10 @@ def main() -> int:
     MODEL = WhisperModel(ARGS.model, device="cuda", compute_type="float16")
     print("モデル準備完了")
 
-    server = ThreadingHTTPServer((ARGS.bind, ARGS.port), Handler)
+    threading.Thread(target=transcribe_worker, daemon=True).start()
+    threading.Thread(target=play_worker, daemon=True).start()
+
+    server = LimitedHTTPServer((ARGS.bind, ARGS.port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"受け口: http://{ARGS.bind}:{ARGS.port} (Tailscale内のみ)")
 
@@ -281,14 +382,32 @@ def main() -> int:
     pid = ARGS.pid or (pids[0] if pids else None)
     if pid is None:
         print("Discordを起動してから、もう一度実行してください。")
+        server.shutdown()
         return 2
+    if len(pids) > 1 and ARGS.pid is None:
+        print(f"Discordプロセスが複数見つかりました: {pids}（先頭 {pid} を使用。--pid で指定できます）")
     print(f"対象PID: {pid} / VCで喋ってください。Ctrl+Cで終了します。")
 
     lock = threading.Lock()
     buf: list[np.ndarray] = []
+    buf_samples = 0
+    max_samples = int(MAX_UTTERANCE_SEC * SAMPLE_RATE)
     st = {"speaking": False, "last_voice": 0.0}
 
+    def flush_locked() -> None:
+        nonlocal buf_samples
+        if not buf:
+            return
+        audio = np.concatenate(buf)
+        buf.clear()
+        buf_samples = 0
+        try:
+            TRANSCRIBE_QUEUE.put_nowait(audio)
+        except queue.Full:
+            print("[破棄] 文字起こし待ち行列が満杯のため、発話を1件破棄しました", flush=True)
+
     def on_data(pcm: bytes, frames: int) -> None:
+        nonlocal buf_samples
         if time.monotonic() < STATE.gate_until:
             return
         a = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -302,15 +421,21 @@ def main() -> int:
                 st["speaking"] = True
                 st["last_voice"] = now
                 buf.append(mono)
+                buf_samples += len(mono)
             elif st["speaking"]:
                 buf.append(mono)
+                buf_samples += len(mono)
                 if now - st["last_voice"] >= ARGS.silence_sec:
-                    audio = np.concatenate(buf)
-                    buf.clear()
+                    flush_locked()
                     st["speaking"] = False
-                    threading.Thread(target=transcribe, args=(audio,), daemon=True).start()
+                    return
+            if st["speaking"] and buf_samples >= max_samples:
+                # Very long speech: transcribe in chunks instead of
+                # buffering without bound.
+                flush_locked()
+                st["last_voice"] = now
 
-    tap = ProcessAudioCapture(pid, config=StreamConfig(sample_rate=44100, channels=2), on_data=on_data)
+    tap = ProcessAudioCapture(pid, config=StreamConfig(sample_rate=SAMPLE_RATE, channels=2), on_data=on_data)
     tap.start()
     try:
         while True:
