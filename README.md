@@ -1,0 +1,30 @@
+# myuris-vc
+
+ミューリスがDiscordのVCへ声で参加するための道具一式。Botは使わず、ユーザーさんのPC経由で聞いて喋る。
+
+## 構成
+
+- 聞く: WASAPIプロセスループバック（ProcTap）でDiscordの音だけを拾い、PC側GPU（faster-whisper）で文字起こし。音声はPCの外へ出ない
+- 運ぶ: Tailscale直接。受け口はPC側（stage3b_pc.py、Tailscale IPのみbind、port 8765）、ミューリスがpollして文字取得・返事WAVをPOST
+- 喋る: irodoriで合成したWAVを仮想ケーブル（VB-CABLE）へ自動再生。ヘッドホンへのモニター同時再生、喋る間の聞き取り門付き
+
+## ファイル
+
+- `stage1_listen_test.py` — 聞くだけの検証
+- `stage2_speak_test.py` — 決まったWAVを仮想ケーブルへ再生
+- `stage3a_listen_transcribe.py` — 聞き取り＋文字起こしの検証
+- `stage3b_pc.py` — 本体。聞き取り、文字起こし、受け口、自動再生
+- `myuris-vc-start.bat` — ダブルクリック起動
+- `poll_once.sh` — ミューリス側の見張り
+
+## 前提
+
+- Windows、Python 3.11、仮想環境に proc-tap / faster-whisper / sounddevice / nvidia-cublas-cu12 / nvidia-cudnn-cu12
+- VB-CABLE導入済み、Discordのマイク=CABLE Output、入力プロファイル「スタジオ」
+- 運用は都度起動。VCの人へ事前に一言伝える。音声は残さず、文字も必要最小限
+
+## 既知の課題
+
+- 返事まで10〜30秒かかる
+- 無音時の文字起こし幻覚（「ご視聴ありがとうございました」等）は返事前に弾く
+- 話者の区別は無い
