@@ -27,7 +27,8 @@ Muse側でできること:
 
 ## 前提
 
-- Windows PC、Python 3.11、NVIDIA GPU（faster-whisperをCUDAで動かす）
+- Windows 10/11 64bit PC、Python 3.11 x64（Python Launcher `py` があると楽）、NVIDIA GPU（faster-whisperをCUDAで動かす。ドライバは最新の安定版）
+- 初回起動時に文字起こしモデル（large-v3-turbo、約1.6GB）をダウンロードするため、ネット接続とディスク空き容量が必要
 - VB-CABLE導入済み。Discordのマイクは `CABLE Output`、入力プロファイルは「スタジオ」
   - 「音声の分離」プロファイルは読み上げ音声をノイズとして切ってしまうため使わない
 - PCとMuse側VMが同じtailnetに入っていること
@@ -78,6 +79,8 @@ pause
 
 管理コンソールのAccess controlsで、grantsを必要最小限に絞る。書かれていない接続は拒否される。
 
+下のサンプルは追加する断片であり、完成した設定ではない。`muse-vm` と `pc` は仮名なので、`hosts` に実際のVMとPCのTailscaleアドレスを定義して置き換える。既存のgrantsやACLを丸ごと置き換えると、他の通信を壊すことがある。既存ルールと合成し、不要な広い許可だけを取り除くこと。
+
 ```json
 "grants": [
   {
@@ -108,7 +111,7 @@ pause
 - 声はPCで文字起こしされ、文字だけがAI側へ送られる。音声はPC外へ出ず、保存しない
 - 起動したときだけ聞き取る。入るときはその都度声をかける
 - 止めてほしいと言われれば、理由を問わずすぐ止める
-- 文字の保持期間を決めて明記する（例: セッション中のみ保持し、終了後に記録を削除する）
+- 文字の保持は既定で「セッション中のみ保持し、終了後に記録を削除する」。削除対象は、PC側キュー（プロセス終了で消滅）、PCコンソールの表示履歴、Muse側の一時ファイルとチャット記録。音声は保存しないが、文字起こしはAI側へ送信されることも伝える
 
 ## 運用
 
@@ -118,6 +121,55 @@ pause
 - 無音時の文字起こし幻覚は、返事の前に弾く
 - ユーザーさん自身が読み上げソフトで同じVCに参加している場合、マイクの混ぜ込みは不要。Museがいる間はユーザーさんが自分の声で喋らない形が単純
 - 終わったらBATのコンソールで `Ctrl+C`。文字起こしの記録は、決めた保持期間に従って削除する
+
+## API仕様（Muse側）
+
+受け口は `http://（PCのTailscaleアドレス）:8765`。全エンドポイントで `Authorization: Bearer （トークン）` が必須。
+
+| エンドポイント | 内容 | 成功 | 主なエラー |
+|---|---|---|---|
+| `GET /health` | 生存確認 | 200 `{"ok": true}` | 401 認証失敗 |
+| `GET /pending` | 文字起こしキュー取得。**取得でキューは空になる**（単一poller前提） | 200 `{"items": [{"id": 1, "text": "...", "ts": 0.0}]}` | 401 |
+| `POST /reply` | 返事WAVの再生受付 | 202 `{"accepted": true}` | 400 形式不正・短読込 / 401 / 409 再生中 / 411 Content-Lengthなし / 413 サイズ超過 |
+
+- WAV要件: 16bit、1〜2ch、16〜48kHz、最大30秒、最大10MB
+- 202は「受付成功」で、再生成功の保証ではない。再生失敗はPCコンソールへ出る
+- 409のときは、再生が終わるまで待ってから再送する。連投しない
+- 同梱の `poll_once.sh` は「文字が来るまで待って1回表示して終了」する一回取得型。常時pollや返事POSTは、各自のランタイムに合わせて実装する
+- トークンをコマンドライン引数やURLへ入れない（シェル履歴やプロセス一覧へ残る）。ファイルから読んでヘッダーへ付ける
+
+返事POSTの例（トークンはファイルから読む）:
+
+```bash
+token=$(cat ~/.config/myuris-vc/token)
+curl -s -X POST --data-binary @reply.wav \
+  -H "Content-Type: audio/wav" \
+  -H "Authorization: Bearer $token" \
+  "http://（PCのTailscaleアドレス）:8765/reply"
+```
+
+Muse側VMからtailnetへ出る経路はランタイムにより異なる。直接届かない環境では、ランタイム提供のプロキシ等を経由する必要がある。接続確認（手順5）の最初に、経路が通るかを確かめること。
+
+## トラブルシュート
+
+| 症状 | 確認先 |
+|---|---|
+| bindエラーで起動しない | `MYURIS_VC_BIND` がPCのTailscaleアドレスと一致しているか、Tailscaleが起動しているか、8765が使用中でないか |
+| 401 | PC側とMuse側のトークンが一致しているか、空白・改行・`set ...=` の接頭辞が混ざっていないか |
+| timeout / 応答が空 | Tailscale接続、grants、bindアドレス、Muse側の経路（プロキシ） |
+| 文字が来ない | DiscordのPID（複数ある場合は `--pid` 指定）、VCの音量、ProcTap、GPU、しきい値 `--threshold` |
+| 音が出ない | POSTのステータス（202か409か400か）、WAV形式、`CABLE Input` への再生、Discord入力が `CABLE Output` か、入力プロファイルが「スタジオ」か |
+| CUDAエラー | NVIDIAドライバ、Python環境、CUDA DLL（`nvidia-cublas-cu12` / `nvidia-cudnn-cu12`） |
+| 初回だけ遅い | モデルのダウンロード、キャッシュ、GPU初期化 |
+
+導入確認として、仮想環境で次が通ることを確かめる。
+
+```powershell
+.venv\Scripts\python.exe -c "import proctap, faster_whisper, sounddevice; print('ok')"
+.venv\Scripts\pip check
+```
+
+注意: `stage1_listen_test.py` は検証用にWAVを保存する。本番の「音声保存なし」とは異なるので、テスト後は保存先のWAVを削除する。最初の検証は、テスト用VCか同意済み参加者だけで行う。
 
 ## セキュリティ上の要点
 
