@@ -28,7 +28,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 - Windows、Python 3.11、仮想環境に proc-tap / faster-whisper / sounddevice / nvidia-cublas-cu12 / nvidia-cudnn-cu12
 - VB-CABLE導入済み、Discordのマイク=CABLE Output、入力プロファイル「スタジオ」
 - 再生デバイスは名前で引く（`--device` 既定は `CABLE Input`）。番号指定も可。ヘッドホンへのモニター同時再生は `--monitor` にデバイス名か番号を指定したときだけ有効（既定は無効）
-- 運用は都度起動。VCの人へ事前に一言伝える。音声は残さず、文字も必要最小限
+- 運用は都度起動。VCの人へ事前に一言伝える。音声はPC外へ出ず保存もしない。文字起こしはAI側へ送信され、保持はセッション中のみで終了後に記録を削除する
 
 ## 既知の課題
 
@@ -38,7 +38,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 
 ## セキュリティ
 
-- 受け口はTailscale IPのみにbindし、`MYURIS_VC_TOKEN` のBearer認証を必須にする（localhost以外はトークン無しで起動しない）。`0.0.0.0` へのbindは拒否する
+- 受け口はTailscale IPのみにbindし（起動時に割当アドレスと照合）、`MYURIS_VC_TOKEN` のBearer認証を必須にする（localhost以外はトークン無しで起動しない）。`0.0.0.0` へのbindは拒否する
 - 返事WAVは10MB・30秒・16bit・1〜2ch・16〜48kHzまで。同時再生は1件
 - 文字起こしキューは最大50件、PC側に永続保存しない
 - トークンはリポジトリやログに入れない。PC側は環境変数、AI側は保管庫で保持する
