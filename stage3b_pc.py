@@ -117,10 +117,10 @@ def _play_reply(wav_bytes: bytes) -> None:
     dur = len(data) / rate
     with STATE.lock:
         STATE.gate_until = time.monotonic() + dur + 0.5
-    print(f"[再生] {dur:.1f}秒 -> device {ARGS.device}", flush=True)
+    print(f"[再生] {dur:.1f}秒 -> device {ARGS.device_index}", flush=True)
     # Also play to the user's headphones so they can hear Myuris.
     threads = []
-    for dev in (ARGS.device, ARGS.monitor):
+    for dev in (ARGS.device_index, ARGS.monitor_index):
         if dev is None or dev < 0:
             continue
         t = threading.Thread(
@@ -200,6 +200,30 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+def resolve_device(spec: str) -> int | None:
+    """Resolve an output device by index or by name substring. None if not found."""
+    import sounddevice as sd
+
+    if spec is None or str(spec).strip() == "":
+        return None
+    spec = str(spec).strip()
+    if spec.lstrip("-").isdigit():
+        idx = int(spec)
+        return idx if idx >= 0 else None
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_output_channels"] > 0 and spec.lower() in d["name"].lower():
+            return i
+    return None
+
+
+def list_output_devices() -> None:
+    import sounddevice as sd
+
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_output_channels"] > 0:
+            print(f"  {i}: {d['name']}")
+
+
 def main() -> int:
     global ARGS, MODEL
     ap = argparse.ArgumentParser(description="Stage 3b PC side")
@@ -207,8 +231,10 @@ def main() -> int:
     ap.add_argument("--model", default="large-v3-turbo")
     ap.add_argument("--bind", default=os.environ.get("MYURIS_VC_BIND", "127.0.0.1"), help="Tailscale IP of this PC (or MYURIS_VC_BIND)")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--device", type=int, default=33, help="CABLE Input device index")
-    ap.add_argument("--monitor", type=int, default=34, help="headphone device index for local monitoring (-1 to disable)")
+    ap.add_argument("--device", default="CABLE Input",
+                    help="output device for the virtual cable: name substring or index (default: CABLE Input)")
+    ap.add_argument("--monitor", default="",
+                    help="headphone device for local monitoring: name substring or index (default: disabled)")
     ap.add_argument("--silence-sec", type=float, default=0.8)
     ap.add_argument("--threshold", type=float, default=0.01)
     ARGS = ap.parse_args()
@@ -228,6 +254,16 @@ def main() -> int:
     if not bind_ip.is_loopback and not TOKEN:
         print("localhost以外へbindする場合は MYURIS_VC_TOKEN が必要です。")
         return 2
+
+    ARGS.device_index = resolve_device(ARGS.device)
+    if ARGS.device_index is None:
+        print(f"出力デバイスが見つかりません: {ARGS.device!r}")
+        print("利用可能な出力デバイス:")
+        list_output_devices()
+        return 2
+    ARGS.monitor_index = resolve_device(ARGS.monitor)
+    if ARGS.monitor and ARGS.monitor_index is None:
+        print(f"モニターデバイスが見つかりません: {ARGS.monitor!r}（モニター無しで続行します）")
 
     add_nvidia_dll_dirs()
     from faster_whisper import WhisperModel
