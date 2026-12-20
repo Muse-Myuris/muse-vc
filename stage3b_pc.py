@@ -12,6 +12,8 @@ import argparse
 import csv
 import io
 import json
+import hmac
+import ipaddress
 import os
 import subprocess
 import sys
@@ -62,6 +64,11 @@ class State:
 STATE = State()
 ARGS = None
 MODEL = None
+TOKEN = os.environ.get("MYURIS_VC_TOKEN", "")
+MAX_WAV_BYTES = 10 * 1024 * 1024
+MAX_PLAY_SEC = 30.0
+MAX_QUEUE = 50
+PLAY_LOCK = threading.Lock()
 
 
 def transcribe(audio44: np.ndarray) -> None:
@@ -76,17 +83,34 @@ def transcribe(audio44: np.ndarray) -> None:
             item = {"id": STATE.next_id, "text": text, "ts": time.time()}
             STATE.next_id += 1
             STATE.queue.append(item)
+            del STATE.queue[:-MAX_QUEUE]
         print(f"[聞き取り] {text}", flush=True)
 
 
 def play_reply(wav_bytes: bytes) -> None:
+    if not PLAY_LOCK.acquire(blocking=False):
+        print("[再生拒否] 再生中です", flush=True)
+        return
+    try:
+        _play_reply(wav_bytes)
+    except Exception as e:
+        print(f"[再生エラー] {e}", flush=True)
+    finally:
+        PLAY_LOCK.release()
+
+
+def _play_reply(wav_bytes: bytes) -> None:
     import sounddevice as sd
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as w:
         ch, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
-        frames = w.readframes(w.getnframes())
-    if width != 2:
-        print(f"16bit WAVのみ対応です（width={width}）")
+        nframes = w.getnframes()
+        frames = w.readframes(nframes)
+    if width != 2 or ch not in (1, 2) or not (16000 <= rate <= 48000):
+        print(f"WAV形式が範囲外です（ch={ch} width={width} rate={rate}）", flush=True)
+        return
+    if nframes / rate > MAX_PLAY_SEC:
+        print(f"WAVが長すぎます（{nframes / rate:.1f}秒）", flush=True)
         return
     data = np.frombuffer(frames, dtype=np.int16).reshape(-1, ch)
     data = (data.astype(np.float32) * 0.5).astype(np.int16)  # -6dB, avoid clipping
@@ -111,10 +135,26 @@ def play_reply(wav_bytes: bytes) -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, fmt, *a):  # quiet
         pass
 
+    def authorized(self) -> bool:
+        if not TOKEN:
+            return True
+        got = self.headers.get("Authorization", "")
+        return hmac.compare_digest(got, f"Bearer {TOKEN}")
+
+    def reject(self, code: int) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
+        if not self.authorized():
+            self.reject(401)
+            return
         if self.path == "/pending":
             with STATE.lock:
                 items = STATE.queue[:]
@@ -136,8 +176,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if not self.authorized():
+            self.reject(401)
+            return
         if self.path == "/reply":
-            length = int(self.headers.get("Content-Length", 0))
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self.reject(411)
+                return
+            if length <= 0 or length > MAX_WAV_BYTES:
+                self.reject(413)
+                return
             data = self.rfile.read(length)
             threading.Thread(target=play_reply, args=(data,), daemon=True).start()
             body = b'{"ok": true}'
@@ -165,6 +215,18 @@ def main() -> int:
 
     if sys.platform != "win32":
         print("Windows専用です。")
+        return 2
+
+    try:
+        bind_ip = ipaddress.ip_address(ARGS.bind)
+    except ValueError:
+        print(f"bindアドレスが不正です: {ARGS.bind}")
+        return 2
+    if bind_ip.is_unspecified:
+        print("0.0.0.0へのbindは拒否します。Tailscale IPを指定してください。")
+        return 2
+    if not bind_ip.is_loopback and not TOKEN:
+        print("localhost以外へbindする場合は MYURIS_VC_TOKEN が必要です。")
         return 2
 
     add_nvidia_dll_dirs()
