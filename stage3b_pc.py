@@ -85,7 +85,7 @@ class State:
 STATE = State()
 ARGS = None
 MODEL = None
-TOKEN = os.environ.get("MYURIS_VC_TOKEN", "")
+TOKEN = os.environ.get("MUSE_VC_TOKEN") or os.environ.get("MYURIS_VC_TOKEN", "")
 MAX_WAV_BYTES = 10 * 1024 * 1024
 MAX_PLAY_SEC = 30.0
 MAX_QUEUE = 50
@@ -312,8 +312,8 @@ def main() -> int:
     ap.add_argument("--pid", type=int, default=None,
                     help="Discord PID to capture (default: first Discord.exe found)")
     ap.add_argument("--model", default="large-v3-turbo")
-    ap.add_argument("--bind", default=os.environ.get("MYURIS_VC_BIND", "127.0.0.1"),
-                    help="Tailscale IP of this PC (or MYURIS_VC_BIND)")
+    ap.add_argument("--bind", default=os.environ.get("MUSE_VC_BIND") or os.environ.get("MYURIS_VC_BIND", "127.0.0.1"),
+                    help="Tailscale IP of this PC (or MUSE_VC_BIND)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--device", default="CABLE Input",
                     help="output device for the virtual cable: name substring or index (default: CABLE Input)")
@@ -339,7 +339,7 @@ def main() -> int:
         return 2
     if not bind_ip.is_loopback:
         if not TOKEN:
-            print("localhost以外へbindする場合は MYURIS_VC_TOKEN が必要です。")
+            print("localhost以外へbindする場合は MUSE_VC_TOKEN が必要です。")
             return 2
         if not ARGS.allow_non_tailscale_bind:
             assigned = tailscale_ips()
