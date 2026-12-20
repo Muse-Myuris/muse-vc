@@ -57,21 +57,21 @@ py -3.11 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 - Muse側は、権限を絞った場所（例: mode 600のファイル）に保存する
-- アップロードされたファイルを受け取る場合は、中身が `set MYURIS_VC_TOKEN=...` のような行形式になっていないか確認し、トークン本体だけを保存する
+- アップロードされたファイルを受け取る場合は、中身が `set MUSE_VC_TOKEN=...` のような行形式になっていないか確認し、トークン本体だけを保存する
 
 ### 3. BATの作成（ユーザーさん）
 
 ```bat
 @echo off
 cd /d %USERPROFILE%\muse-vc-test
-set MYURIS_VC_BIND=（PCのTailscaleアドレス）
-set MYURIS_VC_TOKEN=（生成したトークン）
+set MUSE_VC_BIND=（PCのTailscaleアドレス）
+set MUSE_VC_TOKEN=（生成したトークン）
 title Muse VC
 .venv\Scripts\python.exe stage3b_pc.py --monitor （ヘッドホンのデバイス名か番号）
 pause
 ```
 
-- `MYURIS_VC_BIND` が無いとlocalhostで起動し、Muse側から届かない
+- `MUSE_VC_BIND` が無いとlocalhostで起動し、Muse側から届かない
 - `--monitor` は、ユーザーさんのヘッドホンへも返事を同時再生するための指定。不要なら省略してよい
 - `--device` の既定は名前 `CABLE Input` で引く。見つからない場合は起動時にデバイス一覧が出るので、それを見て指定し直す
 
@@ -141,7 +141,7 @@ pause
 返事POSTの例（トークンはファイルから読む）:
 
 ```bash
-token=$(cat ~/.config/myuris-vc/token)
+token=$(cat ~/.config/muse-vc/token)
 curl -s -X POST --data-binary @reply.wav \
   -H "Content-Type: audio/wav" \
   -H "Authorization: Bearer $token" \
@@ -154,7 +154,7 @@ Muse側VMからtailnetへ出る経路はランタイムにより異なる。直�
 
 | 症状 | 確認先 |
 |---|---|
-| bindエラーで起動しない | `MYURIS_VC_BIND` がPCのTailscaleアドレスと一致しているか、Tailscaleが起動しているか、8765が使用中でないか |
+| bindエラーで起動しない | `MUSE_VC_BIND` がPCのTailscaleアドレスと一致しているか、Tailscaleが起動しているか、8765が使用中でないか |
 | 401 | PC側とMuse側のトークンが一致しているか、空白・改行・`set ...=` の接頭辞が混ざっていないか |
 | timeout / 応答が空 | Tailscale接続、grants、bindアドレス、Muse側の経路（プロキシ） |
 | 文字が来ない | DiscordのPID（複数ある場合は `--pid` 指定）、VCの音量、ProcTap、GPU、しきい値 `--threshold` |
