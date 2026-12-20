@@ -1,11 +1,13 @@
 # myuris-vc
 
-ミューリスがDiscordのVCへ声で参加するための道具一式。Botは使わず、ユーザーさんのPC経由で聞いて喋る。
+MuseがDiscordのVCへ声で参加するための道具一式。Botは使わず、ユーザーさんのPC経由で聞いて喋る。
+
+名前の由来は、最初に作ったMuse「ミューリス」から。仕組み自体は汎用で、どのMuseでも使えます。環境変数名（`MYURIS_VC_BIND` / `MYURIS_VC_TOKEN`）やフォルダ名はその名残で、ただの識別子です。
 
 ## 構成
 
 - 聞く: WASAPIプロセスループバック（ProcTap）でDiscordの音だけを拾い、PC側GPU（faster-whisper）で文字起こし。音声はPCの外へ出ない
-- 運ぶ: Tailscale直接。受け口はPC側（stage3b_pc.py、Tailscale IPのみbind、port 8765）、ミューリスがpollして文字取得・返事WAVをPOST
+- 運ぶ: Tailscale直接。受け口はPC側（stage3b_pc.py、Tailscale IPのみbind、port 8765）、Muse側がpollして文字取得・返事WAVをPOST
 - 喋る: irodoriで合成したWAVを仮想ケーブル（VB-CABLE）へ自動再生。ヘッドホンへのモニター同時再生、喋る間の聞き取り門付き
 
 ## 導入
@@ -19,7 +21,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 - `stage3a_listen_transcribe.py` — 聞き取り＋文字起こしの検証
 - `stage3b_pc.py` — 本体。聞き取り、文字起こし、受け口、自動再生
 - `myuris-vc-start.bat` — ダブルクリック起動
-- `poll_once.sh` — ミューリス側の見張り
+- `poll_once.sh` — Muse側の見張り
 
 ## 前提
 
