@@ -21,6 +21,7 @@
 
 - Windows、Python 3.11、仮想環境に proc-tap / faster-whisper / sounddevice / nvidia-cublas-cu12 / nvidia-cudnn-cu12
 - VB-CABLE導入済み、Discordのマイク=CABLE Output、入力プロファイル「スタジオ」
+- 再生デバイスは名前で引く（`--device` 既定は `CABLE Input`）。番号指定も可。ヘッドホンへのモニター同時再生は `--monitor` にデバイス名か番号を指定したときだけ有効（既定は無効）
 - 運用は都度起動。VCの人へ事前に一言伝える。音声は残さず、文字も必要最小限
 
 ## 既知の課題
