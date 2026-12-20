@@ -2,7 +2,7 @@
 
 MuseがDiscordのVCへ声で参加するための道具一式。Botは使わず、ユーザーさんのPC経由で聞いて喋る。
 
-名前の由来は、最初に作ったMuse「ミューリス」から。仕組み自体は汎用で、どのMuseでも使えます。環境変数名（`MYURIS_VC_BIND` / `MYURIS_VC_TOKEN`）やフォルダ名はその名残で、ただの識別子です。
+最初に作ったMuse「ミューリス」の道具として生まれましたが、仕組み自体は汎用で、どのMuseでも使えます。旧名の環境変数（`MYURIS_VC_BIND` / `MYURIS_VC_TOKEN`）も互換のため受け付けます。
 
 ## 構成
 
@@ -20,7 +20,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 - `stage2_speak_test.py` — 決まったWAVを仮想ケーブルへ再生
 - `stage3a_listen_transcribe.py` — 聞き取り＋文字起こしの検証
 - `stage3b_pc.py` — 本体。聞き取り、文字起こし、受け口、自動再生
-- `myuris-vc-start.bat` — ダブルクリック起動
+- `muse-vc-start.bat` — ダブルクリック起動
 - `poll_once.sh` — Muse側の見張り
 
 ## 前提
@@ -38,7 +38,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 
 ## セキュリティ
 
-- 受け口はTailscale IPのみにbindし（起動時に割当アドレスと照合）、`MYURIS_VC_TOKEN` のBearer認証を必須にする（localhost以外はトークン無しで起動しない）。`0.0.0.0` へのbindは拒否する
+- 受け口はTailscale IPのみにbindし（起動時に割当アドレスと照合）、`MUSE_VC_TOKEN` のBearer認証を必須にする（localhost以外はトークン無しで起動しない）。`0.0.0.0` へのbindは拒否する
 - 返事WAVは10MB・30秒・16bit・1〜2ch・16〜48kHzまで。同時再生は1件
 - 文字起こしキューは最大50件、PC側に永続保存しない
 - トークンはリポジトリやログに入れない。PC側は環境変数、AI側は保管庫で保持する
