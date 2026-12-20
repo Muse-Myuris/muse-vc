@@ -39,11 +39,11 @@ Muse側でできること:
 ### 1. PC側の準備（ユーザーさん）
 
 1. 作業フォルダ（例: `%USERPROFILE%\muse-vc-test`）を作り、このリポジトリのファイル一式を置く
-2. 仮想環境を作り、依存を入れる
+2. 仮想環境を作り、依存を入れる。`requirements-lock.txt` は動作確認済み環境（Windows、Python 3.11 x64、NVIDIA GPU）で固定した全依存。直接依存だけ見たい場合は `requirements.txt` を参照
 
 ```powershell
 py -3.11 -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\pip install -r requirements-lock.txt
 ```
 
 3. VB-CABLEをインストールし、Discordのマイクを `CABLE Output`、入力プロファイルを「スタジオ」にする
