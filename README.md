@@ -8,6 +8,10 @@
 - 運ぶ: Tailscale直接。受け口はPC側（stage3b_pc.py、Tailscale IPのみbind、port 8765）、ミューリスがpollして文字取得・返事WAVをPOST
 - 喋る: irodoriで合成したWAVを仮想ケーブル（VB-CABLE）へ自動再生。ヘッドホンへのモニター同時再生、喋る間の聞き取り門付き
 
+## 導入
+
+Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md](SETUP_FOR_MUSE.md) を読んでください。役割分担、トークン、ACL、告知まで含みます。
+
 ## ファイル
 
 - `stage1_listen_test.py` — 聞くだけの検証
