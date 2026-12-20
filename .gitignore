@@ -1,0 +1,15 @@
+# Local secrets and settings: never commit
+muse-vc.local.bat
+*.local.bat
+token
+*.token
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Audio, logs, model caches
+*.wav
+*.log
+models/
