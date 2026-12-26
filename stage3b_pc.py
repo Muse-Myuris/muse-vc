@@ -27,6 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
+from metrics import MetricsRecorder
+
 
 def add_nvidia_dll_dirs() -> None:
     try:
@@ -79,6 +81,9 @@ class State:
         self.lock = threading.Lock()
         self.queue: list[dict] = []
         self.next_id = 1
+        self.next_utterance_id = 1
+        self.next_reply_id = 1
+        self.dropped_transcribe = 0
         self.gate_until = 0.0  # monotonic time; ignore audio before this
 
 
@@ -92,35 +97,54 @@ MAX_QUEUE = 50
 MAX_UTTERANCE_SEC = 60.0  # split longer speech into chunks of at most this
 SAMPLE_RATE = 44100
 MAX_HTTP_CONNECTIONS = 8
-TRANSCRIBE_QUEUE: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=4)
-PLAY_QUEUE: "queue.Queue[bytes]" = queue.Queue(maxsize=1)
+TRANSCRIBE_QUEUE: "queue.Queue[tuple]" = queue.Queue(maxsize=4)
+PLAY_QUEUE: "queue.Queue[tuple]" = queue.Queue(maxsize=1)
+METRICS = MetricsRecorder()
 
 
-def transcribe(audio44: np.ndarray) -> None:
+def transcribe(audio44: np.ndarray, meta: dict | None = None) -> None:
+    meta = meta or {}
+    uid = meta.get("utterance_id")
+    METRICS.record("transcribe_start", uid, queue_len=TRANSCRIBE_QUEUE.qsize())
     n = int(len(audio44) * 16000 / SAMPLE_RATE)
     if n <= 0:
+        METRICS.record("transcribe_error", uid, error_type="EmptyAudio")
         return
     audio = np.interp(
         np.linspace(0, len(audio44) - 1, n), np.arange(len(audio44)), audio44
     ).astype(np.float32)
     segments, _info = MODEL.transcribe(audio, language="ja", vad_filter=True)
     text = "".join(s.text for s in segments).strip()
+    done_ts = time.time()
+    METRICS.record("transcribe_done", uid)
     if text:
         with STATE.lock:
-            item = {"id": STATE.next_id, "text": text, "ts": time.time()}
+            item = {
+                "id": STATE.next_id,
+                "utterance_id": uid,
+                "text": text,
+                "ts": done_ts,
+                "speech_start_ts": meta.get("speech_start_ts"),
+                "speech_end_ts": meta.get("speech_end_ts"),
+            }
             STATE.next_id += 1
             STATE.queue.append(item)
             del STATE.queue[:-MAX_QUEUE]
+            qlen = len(STATE.queue)
+        METRICS.record("pending_ready", uid, queue_len=qlen)
         print(f"[聞き取り] {text}", flush=True)
 
 
 def transcribe_worker() -> None:
     while True:
-        audio = TRANSCRIBE_QUEUE.get()
+        audio, meta = TRANSCRIBE_QUEUE.get()
         try:
-            transcribe(audio)
+            transcribe(audio, meta)
         except Exception as e:
-            print(f"[文字起こしエラー] {e}", flush=True)
+            # Class name only: messages may embed transcript content.
+            METRICS.record("transcribe_error", (meta or {}).get("utterance_id"),
+                           error_type=type(e).__name__)
+            print(f"[文字起こしエラー] {type(e).__name__}", flush=True)
         finally:
             TRANSCRIBE_QUEUE.task_done()
 
@@ -149,16 +173,19 @@ def validate_wav(wav_bytes: bytes) -> tuple[int, int, int, bytes]:
 
 def play_worker() -> None:
     while True:
-        wav_bytes = PLAY_QUEUE.get()
+        wav_bytes, meta = PLAY_QUEUE.get()
         try:
-            _play_reply(wav_bytes)
+            _play_reply(wav_bytes, meta)
         except Exception as e:
-            print(f"[再生エラー] {e}", flush=True)
+            METRICS.record("playback_error", (meta or {}).get("utterance_id"),
+                           error_type=type(e).__name__)
+            print(f"[再生エラー] {type(e).__name__}", flush=True)
         finally:
             PLAY_QUEUE.task_done()
 
 
-def _play_reply(wav_bytes: bytes) -> None:
+def _play_reply(wav_bytes: bytes, meta: dict | None = None) -> None:
+    meta = meta or {}
     import sounddevice as sd
 
     ch, _width, rate, frames = validate_wav(wav_bytes)
@@ -167,6 +194,8 @@ def _play_reply(wav_bytes: bytes) -> None:
     dur = len(data) / rate
     with STATE.lock:
         STATE.gate_until = time.monotonic() + dur + 0.5
+    METRICS.record("playback_start", meta.get("utterance_id"),
+                   duration_ms=round(dur * 1000))
     print(f"[再生] {dur:.1f}秒 -> device {ARGS.device_index}", flush=True)
     # Also play to the user's headphones so they can hear the Muse.
     threads = []
@@ -181,6 +210,7 @@ def _play_reply(wav_bytes: bytes) -> None:
         threads.append(t)
     for t in threads:
         t.join()
+    METRICS.record("playback_end", meta.get("utterance_id"))
     print("[再生完了]", flush=True)
 
 
@@ -240,7 +270,13 @@ class Handler(BaseHTTPRequestHandler):
             with STATE.lock:
                 items = STATE.queue[:]
                 STATE.queue.clear()
+            for item in items:
+                METRICS.record("pending_fetched", item.get("utterance_id"))
             body = json.dumps({"items": items}, ensure_ascii=False).encode()
+            self.respond(200, body)
+        elif self.path == "/metrics":
+            body = json.dumps({"events": METRICS.events()},
+                              ensure_ascii=False).encode()
             self.respond(200, body)
         elif self.path == "/health":
             self.respond(200, b'{"ok": true}')
@@ -272,12 +308,22 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({"error": str(e)}, ensure_ascii=False).encode()
             self.respond(400, body)
             return
+        with STATE.lock:
+            reply_id = STATE.next_reply_id
+            STATE.next_reply_id += 1
+        # Optional correlation: Muse may send X-Utterance-Id.
         try:
-            PLAY_QUEUE.put_nowait(data)
+            uid = int(self.headers.get("X-Utterance-Id", ""))
+        except ValueError:
+            uid = None
+        try:
+            PLAY_QUEUE.put_nowait((data, {"reply_id": reply_id,
+                                          "utterance_id": uid}))
         except queue.Full:
             # A reply is already playing or queued.
             self.respond(409, b'{"error": "busy"}')
             return
+        METRICS.record("reply_accepted", uid, bytes_len=len(data))
         # Accepted for playback; this does not guarantee playback success.
         self.respond(202, b'{"accepted": true}')
 
@@ -307,7 +353,7 @@ def list_output_devices() -> None:
 
 
 def main() -> int:
-    global ARGS, MODEL
+    global ARGS, MODEL, METRICS
     ap = argparse.ArgumentParser(description="muse-vc PC side")
     ap.add_argument("--pid", type=int, default=None,
                     help="Discord PID to capture (default: first Discord.exe found)")
@@ -321,9 +367,16 @@ def main() -> int:
                     help="headphone device for local monitoring: name substring or index (default: disabled)")
     ap.add_argument("--silence-sec", type=float, default=0.8)
     ap.add_argument("--threshold", type=float, default=0.01)
+    ap.add_argument("--metrics-buffer", type=int, default=1000,
+                    help="max latency metric events kept in memory (default: 1000)")
+    ap.add_argument("--no-metrics-console", action="store_true",
+                    help="do not print latency metric events to the console")
     ap.add_argument("--allow-non-tailscale-bind", action="store_true",
                     help="skip the Tailscale IP check (not recommended)")
     ARGS = ap.parse_args()
+    global METRICS
+    METRICS = MetricsRecorder(maxlen=ARGS.metrics_buffer,
+                              console=not ARGS.no_metrics_console)
 
     if sys.platform != "win32":
         print("Windows専用です。")
@@ -392,18 +445,33 @@ def main() -> int:
     buf: list[np.ndarray] = []
     buf_samples = 0
     max_samples = int(MAX_UTTERANCE_SEC * SAMPLE_RATE)
-    st = {"speaking": False, "last_voice": 0.0}
+    st = {"speaking": False, "last_voice": 0.0, "speech_start_ts": None}
 
-    def flush_locked() -> None:
+    def flush_locked(reason: str = "silence") -> None:
         nonlocal buf_samples
         if not buf:
             return
         audio = np.concatenate(buf)
         buf.clear()
         buf_samples = 0
+        with STATE.lock:
+            uid = STATE.next_utterance_id
+            STATE.next_utterance_id += 1
+        meta = {"utterance_id": uid,
+                "speech_start_ts": st["speech_start_ts"],
+                "speech_end_ts": time.time()}
+        METRICS.record("speech_start", uid,
+                       _mono_ns=st.get("speech_start_mono_ns"),
+                       _utc=st.get("speech_start_ts"))
+        METRICS.record("speech_end", uid, reason=reason,
+                       queue_len=TRANSCRIBE_QUEUE.qsize())
         try:
-            TRANSCRIBE_QUEUE.put_nowait(audio)
+            TRANSCRIBE_QUEUE.put_nowait((audio, meta))
         except queue.Full:
+            with STATE.lock:
+                STATE.dropped_transcribe += 1
+                dropped = STATE.dropped_transcribe
+            METRICS.record("transcribe_dropped", uid, dropped=dropped)
             print("[破棄] 文字起こし待ち行列が満杯のため、発話を1件破棄しました", flush=True)
 
     def on_data(pcm: bytes, frames: int) -> None:
@@ -418,6 +486,9 @@ def main() -> int:
         now = time.monotonic()
         with lock:
             if rms >= ARGS.threshold:
+                if not st["speaking"]:
+                    st["speech_start_ts"] = time.time()
+                    st["speech_start_mono_ns"] = time.monotonic_ns()
                 st["speaking"] = True
                 st["last_voice"] = now
                 buf.append(mono)
@@ -426,13 +497,16 @@ def main() -> int:
                 buf.append(mono)
                 buf_samples += len(mono)
                 if now - st["last_voice"] >= ARGS.silence_sec:
-                    flush_locked()
+                    flush_locked("silence")
                     st["speaking"] = False
+                    st["speech_start_ts"] = None
                     return
             if st["speaking"] and buf_samples >= max_samples:
                 # Very long speech: transcribe in chunks instead of
                 # buffering without bound.
-                flush_locked()
+                flush_locked("chunk")
+                st["speech_start_ts"] = time.time()
+                st["speech_start_mono_ns"] = time.monotonic_ns()
                 st["last_voice"] = now
 
     tap = ProcessAudioCapture(pid, config=StreamConfig(sample_rate=SAMPLE_RATE, channels=2), on_data=on_data)
