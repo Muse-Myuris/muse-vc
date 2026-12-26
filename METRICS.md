@@ -64,7 +64,7 @@ python muse_metrics.py reply reply.wav --id 7 --session-id <session_id> --host <
 `muse_fetch` は記録されず、集計ではPC側 `pending_fetched` が代替になります）。
 
 なお、このヘルパーは記録と投稿の経路を提供するだけです。エージェントの
-実行環境へいつ・どこで組み込むか（取得や生成の節目で呼ぶ等）は、各Claude
+実行環境へいつ・どこで組み込むか（取得や生成の節目で呼ぶ等）は、各Muse
 セットアップの運用側で決めてください。
 
 記録するイベントは次のとおりです。
@@ -82,7 +82,7 @@ python muse_metrics.py reply reply.wav --id 7 --session-id <session_id> --host <
 
 ## 集計
 
-PC側コンソールログとClaude側記録を合わせて集計します。
+PC側コンソールログとMuse側記録を合わせて集計します。
 
 ```bash
 python metrics_summary.py pc.log muse.log
@@ -93,10 +93,13 @@ curl -H "Authorization: Bearer $TOKEN" http://<PCのTailscale IP>:8765/metrics |
 区間ごとに件数・中央値・p90（nearest-rank方式）・最大値を出します。
 集計キーは `(session_id, utterance_id)` です。`session_id` の無い旧形式
 ログのイベントは別グループとして扱われ、セッション付きイベントとは
-結合されません（旧形式同士は従来どおり結合されます）。
+結合されません。ただし旧形式同士は従来どおり `utterance_id` 単独で
+結合されるため、複数セッション分の旧形式ログを混ぜると別セッションの
+同じ `utterance_id` が同一発話として誤結合されます。旧形式ログを集計
+する場合は、1セッション分だけを渡してください。
 「TTS完了→PC再生投入」と「発話開始→PC再生投入」は、再生投入時刻までの
 区間で、音声デバイスの出力開始までの遅延は含みません。プロセスをまたぐ区間は
-UTC時刻差のため、PCとClaude側の時計ずれの影響を受ける参考値です。
+UTC時刻差のため、PCとMuse側の時計ずれの影響を受ける参考値です。
 
 実機測定の目安は20〜30発話（短い発話／長めの発話、連続発話／間が空く発話を含む）。
 件数が足りない場合は、その制約を記録してください。

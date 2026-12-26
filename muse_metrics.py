@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Claude-side latency metrics helper for muse-vc.
+"""Muse-side latency metrics helper for muse-vc.
 
 Records metadata-only events (never transcript/reply text or credentials)
 as JSON lines, and posts reply WAVs to /reply with the X-Utterance-Id and
-X-Session-Id headers so PC-side playback events join up with Claude-side
+X-Session-Id headers so PC-side playback events join up with Muse-side
 events. The session_id comes from the fetched /pending item; pass it back
 with --session-id on record/reply. utterance_id restarts at 1 on every PC
 launch, so (session_id, utterance_id) is the join key.
@@ -34,7 +34,7 @@ from pathlib import Path
 
 from metrics import MetricsRecorder
 
-# Claude-side event names (see METRICS.md). muse_fetch is the fetch event
+# Muse-side event names (see METRICS.md). muse_fetch is the fetch event
 # metrics_summary.py expects; pending_fetched is its PC-side fallback.
 CLAUDE_EVENTS = frozenset({
     "muse_fetch",
@@ -51,7 +51,7 @@ TOKEN_FILES = ("~/.config/muse-vc/token", "~/.config/myuris-vc/token")
 
 
 class MuseMetrics:
-    """Append metadata-only Claude-side events to a JSONL file."""
+    """Append metadata-only Muse-side events to a JSONL file."""
 
     def __init__(self, log_path: str = DEFAULT_LOG) -> None:
         self.log_path = log_path
@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="JSONL metrics log path")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_record = sub.add_parser("record", help="record one Claude-side event")
+    p_record = sub.add_parser("record", help="record one Muse-side event")
     p_record.add_argument("event", choices=sorted(CLAUDE_EVENTS))
     p_record.add_argument("--id", type=int, default=None,
                           help="utterance_id from the fetched item")
