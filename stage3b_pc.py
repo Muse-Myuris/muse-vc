@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -83,6 +84,9 @@ class State:
         self.next_id = 1
         self.next_utterance_id = 1
         self.next_reply_id = 1
+        # One id per process run; utterance_id restarts at 1 each launch,
+        # so metrics join on (session_id, utterance_id).
+        self.session_id = uuid.uuid4().hex
         self.dropped_transcribe = 0
         self.gate_until = 0.0  # monotonic time; ignore audio before this
 
@@ -99,7 +103,7 @@ SAMPLE_RATE = 44100
 MAX_HTTP_CONNECTIONS = 8
 TRANSCRIBE_QUEUE: "queue.Queue[tuple]" = queue.Queue(maxsize=4)
 PLAY_QUEUE: "queue.Queue[tuple]" = queue.Queue(maxsize=1)
-METRICS = MetricsRecorder()
+METRICS = MetricsRecorder(session_id=STATE.session_id)
 
 
 def transcribe(audio44: np.ndarray, meta: dict | None = None) -> None:
@@ -121,6 +125,7 @@ def transcribe(audio44: np.ndarray, meta: dict | None = None) -> None:
         with STATE.lock:
             item = {
                 "id": STATE.next_id,
+                "session_id": STATE.session_id,
                 "utterance_id": uid,
                 "text": text,
                 "ts": done_ts,
@@ -178,6 +183,7 @@ def play_worker() -> None:
             _play_reply(wav_bytes, meta)
         except Exception as e:
             METRICS.record("playback_error", (meta or {}).get("utterance_id"),
+                           session_id=(meta or {}).get("session_id"),
                            error_type=type(e).__name__)
             print(f"[再生エラー] {type(e).__name__}", flush=True)
         finally:
@@ -195,6 +201,7 @@ def _play_reply(wav_bytes: bytes, meta: dict | None = None) -> None:
     with STATE.lock:
         STATE.gate_until = time.monotonic() + dur + 0.5
     METRICS.record("playback_submit", meta.get("utterance_id"),
+                   session_id=meta.get("session_id"),
                    duration_ms=round(dur * 1000))
     print(f"[再生] {dur:.1f}秒 -> device {ARGS.device_index}", flush=True)
     # Also play to the user's headphones so they can hear the Muse.
@@ -210,7 +217,8 @@ def _play_reply(wav_bytes: bytes, meta: dict | None = None) -> None:
         threads.append(t)
     for t in threads:
         t.join()
-    METRICS.record("playback_end", meta.get("utterance_id"))
+    METRICS.record("playback_end", meta.get("utterance_id"),
+                   session_id=meta.get("session_id"))
     print("[再生完了]", flush=True)
 
 
@@ -311,19 +319,25 @@ class Handler(BaseHTTPRequestHandler):
         with STATE.lock:
             reply_id = STATE.next_reply_id
             STATE.next_reply_id += 1
-        # Optional correlation: Muse may send X-Utterance-Id.
+        # Optional correlation: Muse may send X-Utterance-Id and
+        # X-Session-Id (the session_id from the fetched /pending item).
         try:
             uid = int(self.headers.get("X-Utterance-Id", ""))
         except ValueError:
             uid = None
+        sid = self.headers.get("X-Session-Id", "").strip()[:64] or None
+        if sid is not None and not all(c.isalnum() or c in "-_" for c in sid):
+            sid = None
         try:
             PLAY_QUEUE.put_nowait((data, {"reply_id": reply_id,
-                                          "utterance_id": uid}))
+                                          "utterance_id": uid,
+                                          "session_id": sid}))
         except queue.Full:
             # A reply is already playing or queued.
             self.respond(409, b'{"error": "busy"}')
             return
-        METRICS.record("reply_accepted", uid, bytes_len=len(data))
+        METRICS.record("reply_accepted", uid, session_id=sid,
+                       bytes_len=len(data))
         # Accepted for playback; this does not guarantee playback success.
         self.respond(202, b'{"accepted": true}')
 
@@ -376,7 +390,8 @@ def main() -> int:
     ARGS = ap.parse_args()
     global METRICS
     METRICS = MetricsRecorder(maxlen=ARGS.metrics_buffer,
-                              console=not ARGS.no_metrics_console)
+                              console=not ARGS.no_metrics_console,
+                              session_id=STATE.session_id)
 
     if sys.platform != "win32":
         print("Windows専用です。")

@@ -2,19 +2,23 @@
 """Claude-side latency metrics helper for muse-vc.
 
 Records metadata-only events (never transcript/reply text or credentials)
-as JSON lines, and posts reply WAVs to /reply with the X-Utterance-Id
-header so PC-side playback events join up with Claude-side events.
+as JSON lines, and posts reply WAVs to /reply with the X-Utterance-Id and
+X-Session-Id headers so PC-side playback events join up with Claude-side
+events. The session_id comes from the fetched /pending item; pass it back
+with --session-id on record/reply. utterance_id restarts at 1 on every PC
+launch, so (session_id, utterance_id) is the join key.
 
 This helper only provides the recording/posting path. Wiring it into the
 agent runtime (when to call record/fetch/reply) is an operational choice
 of each Muse setup; see METRICS.md.
 
-Usage:
-  python muse_metrics.py record muse_fetch --id 7 --log muse-metrics.jsonl
-  python muse_metrics.py record muse_generate_done --id 7 --log muse-metrics.jsonl
+Usage (--log works before or after the subcommand):
   python muse_metrics.py fetch --host <PC Tailscale IP> --log muse-metrics.jsonl
-  python muse_metrics.py reply reply.wav --id 7 --host <PC Tailscale IP> \
-      --log muse-metrics.jsonl
+  python muse_metrics.py record muse_generate_done --id 7 \
+      --session-id <session_id from the fetched item> --log muse-metrics.jsonl
+  python muse_metrics.py reply reply.wav --id 7 \
+      --session-id <session_id from the fetched item> \
+      --host <PC Tailscale IP> --log muse-metrics.jsonl
 
 Token: read from ~/.config/muse-vc/token (fallback ~/.config/myuris-vc/token),
 same as poll_once.sh. It is never written to the metrics log.
@@ -53,11 +57,13 @@ class MuseMetrics:
         self.log_path = log_path
         self._recorder = MetricsRecorder(console=False, source="muse")
 
-    def record(self, event: str, utterance_id=None, **meta) -> dict | None:
+    def record(self, event: str, utterance_id=None, session_id=None,
+               **meta) -> dict | None:
         """Record one event. Unknown events and content keys are dropped."""
         if event not in CLAUDE_EVENTS:
             return None
-        entry = self._recorder.record(event, utterance_id, **meta)
+        entry = self._recorder.record(event, utterance_id,
+                                      session_id=session_id, **meta)
         if entry is None:
             return None
         try:
@@ -98,20 +104,24 @@ def fetch_pending(host: str, port: int, token: str, metrics: MuseMetrics,
         payload = json.loads(resp.read().decode("utf-8"))
     for item in payload.get("items", []):
         metrics.record("muse_fetch",
-                       item.get("utterance_id", item.get("id")))
+                       item.get("utterance_id", item.get("id")),
+                       session_id=item.get("session_id"))
     return payload
 
 
 def post_reply(wav_bytes: bytes, utterance_id, host: str, port: int,
                token: str, metrics: MuseMetrics,
-               proxy: str | None = None, timeout: float = 30) -> int:
-    """POST a reply WAV with X-Utterance-Id, recording start/done/error."""
+               proxy: str | None = None, timeout: float = 30,
+               session_id: str | None = None) -> int:
+    """POST a reply WAV with correlation headers, recording start/done/error."""
     metrics.record("muse_reply_post_start", utterance_id,
-                   bytes_len=len(wav_bytes))
+                   session_id=session_id, bytes_len=len(wav_bytes))
     headers = {"Authorization": f"Bearer {token}",
                "Content-Type": "audio/wav"}
     if utterance_id is not None:
         headers["X-Utterance-Id"] = str(utterance_id)
+    if session_id:
+        headers["X-Session-Id"] = str(session_id)
     req = urllib.request.Request(f"http://{host}:{port}/reply",
                                  data=wav_bytes, headers=headers,
                                  method="POST")
@@ -121,9 +131,11 @@ def post_reply(wav_bytes: bytes, utterance_id, host: str, port: int,
             resp.read()
     except Exception as e:
         metrics.record("muse_reply_post_error", utterance_id,
+                       session_id=session_id,
                        error_type=type(e).__name__)
         raise
-    metrics.record("muse_reply_post_done", utterance_id)
+    metrics.record("muse_reply_post_done", utterance_id,
+                   session_id=session_id)
     return status
 
 
@@ -137,6 +149,10 @@ def main(argv: list[str] | None = None) -> int:
     p_record.add_argument("event", choices=sorted(CLAUDE_EVENTS))
     p_record.add_argument("--id", type=int, default=None,
                           help="utterance_id from the fetched item")
+    p_record.add_argument("--session-id", default=None,
+                          help="session_id from the fetched item")
+    p_record.add_argument("--log", default=argparse.SUPPRESS,
+                          help="JSONL metrics log path")
 
     for name, help_text in (("fetch", "GET /pending once and record muse_fetch"),
                             ("reply", "POST a reply WAV with X-Utterance-Id")):
@@ -145,15 +161,21 @@ def main(argv: list[str] | None = None) -> int:
             "MUSE_VC_HOST", os.environ.get("MYURIS_VC_HOST", "127.0.0.1")))
         p.add_argument("--port", type=int, default=8765)
         p.add_argument("--proxy", default=None)
+        p.add_argument("--log", default=argparse.SUPPRESS,
+                       help="JSONL metrics log path")
         if name == "reply":
             p.add_argument("wav", help="reply WAV file")
             p.add_argument("--id", type=int, default=None,
                            help="utterance_id this reply answers")
+            p.add_argument("--session-id", default=None,
+                           help="session_id from the fetched item")
 
     args = parser.parse_args(argv)
-    metrics = MuseMetrics(args.log)
+    # --log may appear before or after the subcommand; the later one wins.
+    metrics = MuseMetrics(args.log or DEFAULT_LOG)
     if args.command == "record":
-        entry = metrics.record(args.event, args.id)
+        entry = metrics.record(args.event, args.id,
+                               session_id=args.session_id)
         print(json.dumps(entry, ensure_ascii=False))
         return 0 if entry else 1
     token = read_token()
@@ -164,7 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     wav_bytes = Path(args.wav).read_bytes()
     status = post_reply(wav_bytes, args.id, args.host, args.port, token,
-                        metrics, proxy=args.proxy)
+                        metrics, proxy=args.proxy,
+                        session_id=args.session_id)
     print(json.dumps({"status": status}))
     return 0
 

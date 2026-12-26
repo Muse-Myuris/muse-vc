@@ -24,27 +24,39 @@
 | `playback_end` | 再生終了（全デバイスの再生スレッド完了） |
 | `playback_error` | 再生失敗（`error_type` は例外クラス名のみ） |
 
-各イベントは `utterance_id`（発話の相関ID）、`mono_ns`（単調時計）、
-`utc` / `utc_iso`（UTC時刻）を持ちます。`/pending` の各itemにも
-`utterance_id`、`speech_start_ts`、`speech_end_ts` が追加されます
-（既存の `id` / `text` / `ts` は従来どおり）。`/reply` へ
-`X-Utterance-Id` ヘッダーを付けると、再生イベントも同じIDで結び付きます。
+各イベントは `session_id`、`utterance_id`（発話の相関ID）、`mono_ns`
+（単調時計）、`utc` / `utc_iso`（UTC時刻）を持ちます。
+
+`session_id` はPCプロセス起動ごとに発行されるUUIDです。`utterance_id` は
+起動ごとに1へ戻るため、イベントの結合キーは
+`(session_id, utterance_id)` の組です。再起動をまたいでログを結合しても、
+別セッションの同じ `utterance_id` が同一発話として誤結合されることは
+ありません。
+
+`/pending` の各itemにも `session_id`、`utterance_id`、`speech_start_ts`、
+`speech_end_ts` が追加されます（既存の `id` / `text` / `ts` は従来どおり）。
+Muse側は取得したitemの `session_id` を保持し、以降の記録と `/reply` 投稿
+（`X-Session-Id` / `X-Utterance-Id` ヘッダー）へ引き継いでください。
+PC側はその `session_id` で `reply_accepted` と再生イベントを記録します。
+ヘッダーが無い場合は現在のPCセッションのIDで記録されます。
 
 ## Muse側イベント
 
 記録用ヘルパー `muse_metrics.py` を用意しています。メタデータのみを
-JSONLへ追記し、`/reply` 投稿時に `X-Utterance-Id` ヘッダーを付けます。
+JSONLへ追記し、`/reply` 投稿時に `X-Utterance-Id` と `X-Session-Id`
+ヘッダーを付けます。`--log` はサブコマンドの前後どちらでも指定できます。
 トークンは `~/.config/muse-vc/token` から読み、ログには出しません。
 
 ```bash
-# 発言取得（muse_fetch を記録し、payloadを標準出力へ）
+# 発言取得（muse_fetch を記録し、payloadを標準出力へ。
+# itemの session_id / utterance_id を以降の記録へ引き継ぐ）
 python muse_metrics.py fetch --host <PCのTailscale IP> --log muse-metrics.jsonl
-# 生成・TTSなどの節目を記録
-python muse_metrics.py record muse_generate_start --id 7 --log muse-metrics.jsonl
-python muse_metrics.py record muse_generate_done --id 7 --log muse-metrics.jsonl
-python muse_metrics.py record muse_tts_done --id 7 --log muse-metrics.jsonl
-# 返答投稿（X-Utterance-Id 付き、POST開始/完了も記録）
-python muse_metrics.py reply reply.wav --id 7 --host <PCのTailscale IP> --log muse-metrics.jsonl
+# 生成・TTSなどの節目を記録（--session-id は取得したitemのもの）
+python muse_metrics.py record muse_generate_start --id 7 --session-id <session_id> --log muse-metrics.jsonl
+python muse_metrics.py record muse_generate_done --id 7 --session-id <session_id> --log muse-metrics.jsonl
+python muse_metrics.py record muse_tts_done --id 7 --session-id <session_id> --log muse-metrics.jsonl
+# 返答投稿（X-Utterance-Id / X-Session-Id 付き、POST開始/完了も記録）
+python muse_metrics.py reply reply.wav --id 7 --session-id <session_id> --host <PCのTailscale IP> --log muse-metrics.jsonl
 ```
 
 経路にプロキシが要る場合は `--proxy` または環境変数 `MUSE_VC_PROXY` を
@@ -65,7 +77,8 @@ python muse_metrics.py reply reply.wav --id 7 --host <PCのTailscale IP> --log m
 | `muse_reply_post_start` / `muse_reply_post_done` | `/reply` POST開始 / 完了 |
 | `muse_reply_post_error` | `/reply` POST失敗（`error_type` は例外クラス名のみ） |
 
-`source` は `"muse"`、`utterance_id` は取得したitemのものをそのまま使います。
+`source` は `"muse"`、`session_id` と `utterance_id` は取得したitemのものを
+そのまま使います。
 
 ## 集計
 
@@ -78,6 +91,9 @@ curl -H "Authorization: Bearer $TOKEN" http://<PCのTailscale IP>:8765/metrics |
 ```
 
 区間ごとに件数・中央値・p90（nearest-rank方式）・最大値を出します。
+集計キーは `(session_id, utterance_id)` です。`session_id` の無い旧形式
+ログのイベントは別グループとして扱われ、セッション付きイベントとは
+結合されません（旧形式同士は従来どおり結合されます）。
 「TTS完了→PC再生投入」と「発話開始→PC再生投入」は、再生投入時刻までの
 区間で、音声デバイスの出力開始までの遅延は含みません。プロセスをまたぐ区間は
 UTC時刻差のため、PCとClaude側の時計ずれの影響を受ける参考値です。

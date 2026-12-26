@@ -26,11 +26,14 @@ DEFAULT_BUFFER_SIZE = 1000
 
 class MetricsRecorder:
     def __init__(self, maxlen: int = DEFAULT_BUFFER_SIZE, console: bool = True,
-                 source: str = "pc") -> None:
+                 source: str = "pc", session_id: str | None = None) -> None:
         self._events: deque = deque(maxlen=max(1, int(maxlen)))
         self._lock = threading.Lock()
         self.console = console
         self.source = source
+        # Identifies one PC process run. utterance_id restarts at 1 on
+        # every launch, so (session_id, utterance_id) is the join key.
+        self.session_id = session_id
 
     def record(self, event: str, utterance_id=None, **meta) -> dict | None:
         """Append one event. Returns the event dict, or None on failure."""
@@ -39,9 +42,11 @@ class MetricsRecorder:
             # observed earlier (e.g. speech start, id assigned at flush).
             mono_override = meta.pop("_mono_ns", None)
             utc_override = meta.pop("_utc", None)
+            session_id = meta.pop("session_id", None) or self.session_id
             now_utc = utc_override if isinstance(utc_override, (int, float)) else time.time()
             entry = {
                 "event": str(event),
+                "session_id": session_id,
                 "utterance_id": utterance_id,
                 "source": self.source,
                 "mono_ns": mono_override if isinstance(mono_override, int) else time.monotonic_ns(),

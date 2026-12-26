@@ -61,6 +61,42 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(rows["発話開始→発話区間確定"]["median_ms"], 1000)
         self.assertAlmostEqual(rows["文字起こし完了→Muse取得"]["max_ms"], 3000)
 
+    def test_same_utterance_id_different_sessions_do_not_merge(self):
+        events = []
+        # Session A: speech 0->1s. Session B (after PC restart, id reused):
+        # speech 100->103s. Merging by id alone would mix the two.
+        for sid, base, dur in (("sess-a", 0.0, 1.0), ("sess-b", 100.0, 3.0)):
+            events += [
+                {"event": "speech_start", "session_id": sid,
+                 "utterance_id": 1, "source": "pc",
+                 "mono_ns": int(base * 1e9), "utc": base},
+                {"event": "speech_end", "session_id": sid,
+                 "utterance_id": 1, "source": "pc",
+                 "mono_ns": int((base + dur) * 1e9), "utc": base + dur},
+            ]
+        rows = {r["label"]: r for r in metrics_summary.summarize(events)}
+        row = rows["発話開始→発話区間確定"]
+        self.assertEqual(row["count"], 2)
+        self.assertAlmostEqual(row["median_ms"], 2000)
+        self.assertAlmostEqual(row["max_ms"], 3000)
+
+    def test_legacy_events_without_session_id_form_own_group(self):
+        events = [
+            # Legacy PC events (no session_id) join with each other...
+            {"event": "speech_start", "utterance_id": 1, "source": "pc",
+             "mono_ns": 0, "utc": 0.0},
+            {"event": "speech_end", "utterance_id": 1, "source": "pc",
+             "mono_ns": int(2e9), "utc": 2.0},
+            # ...but never with a session-tagged event reusing the id.
+            {"event": "speech_end", "session_id": "sess-a",
+             "utterance_id": 1, "source": "pc",
+             "mono_ns": int(9e9), "utc": 9.0},
+        ]
+        rows = {r["label"]: r for r in metrics_summary.summarize(events)}
+        row = rows["発話開始→発話区間確定"]
+        self.assertEqual(row["count"], 1)
+        self.assertAlmostEqual(row["max_ms"], 2000)
+
     def test_load_console_lines(self):
         text = '[metrics] {"event": "speech_start", "utterance_id": 1}\nnoise\n'
         self.assertEqual(len(metrics_summary.load_events(text)), 1)
@@ -86,6 +122,16 @@ class Stage3bTest(unittest.TestCase):
         stage3b_pc.STATE.next_id = 1
         stage3b_pc.METRICS = MetricsRecorder(console=False)
         stage3b_pc.MODEL = FakeModel()
+
+    def test_item_and_events_carry_session_id(self):
+        stage3b_pc.METRICS = MetricsRecorder(
+            console=False, session_id=stage3b_pc.STATE.session_id)
+        audio = np.zeros(44100, dtype=np.float32)
+        stage3b_pc.transcribe(audio, {"utterance_id": 7})
+        item = stage3b_pc.STATE.queue[0]
+        self.assertEqual(item["session_id"], stage3b_pc.STATE.session_id)
+        for e in stage3b_pc.METRICS.events():
+            self.assertEqual(e["session_id"], stage3b_pc.STATE.session_id)
 
     def test_transcribe_item_fields_and_events(self):
         audio = np.zeros(44100, dtype=np.float32)
@@ -205,6 +251,46 @@ class MuseMetricsTest(unittest.TestCase):
         self.assertIn("muse_reply_post_start", blob)
         self.assertIn("muse_reply_post_done", blob)
         self.assertNotIn("tok123", blob)
+
+    def test_post_reply_sets_session_header_and_records_it(self):
+        opener = FakeOpener()
+        with mock.patch.object(muse_metrics, "_opener",
+                               return_value=opener):
+            muse_metrics.post_reply(b"RIFFfake", 7, "127.0.0.1", 8765,
+                                    "tok123", self.metrics,
+                                    session_id="sess-a")
+        self.assertEqual(opener.requests[0].get_header("X-session-id"),
+                         "sess-a")
+        for line in self.log_text().splitlines():
+            self.assertEqual(json.loads(line)["session_id"], "sess-a")
+
+    def test_fetch_records_session_id_from_item(self):
+        body = json.dumps({"items": [
+            {"id": 3, "session_id": "sess-a", "utterance_id": 7,
+             "text": "秘密の発言"}]}).encode("utf-8")
+        opener = FakeOpener(body)
+        with mock.patch.object(muse_metrics, "_opener",
+                               return_value=opener):
+            muse_metrics.fetch_pending("127.0.0.1", 8765, "tok123",
+                                       self.metrics)
+        entry = json.loads(self.log_text().splitlines()[0])
+        self.assertEqual(entry["session_id"], "sess-a")
+        self.assertEqual(entry["utterance_id"], 7)
+
+    def test_cli_log_after_subcommand(self):
+        # The documented example shape: --log after the subcommand.
+        rc = muse_metrics.main(["record", "muse_generate_done", "--id", "7",
+                                "--session-id", "sess-a",
+                                "--log", self.log])
+        self.assertEqual(rc, 0)
+        entry = json.loads(self.log_text().splitlines()[0])
+        self.assertEqual(entry["session_id"], "sess-a")
+
+    def test_cli_log_before_subcommand(self):
+        rc = muse_metrics.main(["--log", self.log, "record",
+                                "muse_generate_done", "--id", "7"])
+        self.assertEqual(rc, 0)
+        self.assertIn("muse_generate_done", self.log_text())
 
     def test_fetch_records_ids_not_text(self):
         body = json.dumps({"items": [

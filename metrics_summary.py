@@ -74,12 +74,17 @@ def p90_nearest_rank(sorted_values: list[float]) -> float:
 
 
 def summarize(events: list[dict]) -> list[dict]:
+    # Join key is (session_id, utterance_id): utterance_id restarts at 1
+    # on every PC launch, so the id alone would merge different sessions.
+    # Legacy events without session_id form their own (None) group and
+    # never join with session-tagged events.
     by_id: dict = {}
     for entry in events:
         uid = entry.get("utterance_id")
         if uid is None:
             continue
-        by_id.setdefault(uid, {})[entry.get("event")] = entry
+        key = (entry.get("session_id"), uid)
+        by_id.setdefault(key, {})[entry.get("event")] = entry
     rows = []
     for label, start_name, end_name, cross in INTERVALS:
         values = []
