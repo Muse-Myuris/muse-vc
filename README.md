@@ -22,7 +22,7 @@ Museが自分のユーザーさんへ導入する場合は、[SETUP_FOR_MUSE.md]
 - `stage3b_pc.py` — 本体。聞き取り、文字起こし、受け口、自動再生
 - `muse-vc-start.bat` — ダブルクリック起動
 - `poll_once.sh` — Muse側の見張り
-- `metrics.py` / `metrics_summary.py` / `METRICS.md` — 遅延計測（メタデータのみ）と集計
+- `metrics.py` / `muse_metrics.py` / `metrics_summary.py` / `METRICS.md` — 遅延計測（メタデータのみ）、Muse側記録ヘルパーと集計
 
 ## 前提
 

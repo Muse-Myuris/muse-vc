@@ -20,7 +20,8 @@
 | `pending_ready` | Museが取得できる状態になった |
 | `pending_fetched` | `/pending` で取得された |
 | `reply_accepted` | `/reply` を受け付けた |
-| `playback_start` / `playback_end` | 再生開始 / 終了 |
+| `playback_submit` | 再生投入（再生スレッド開始直前。音声デバイスから実際に出力され始める時刻ではなく、デバイス遅延は含まない） |
+| `playback_end` | 再生終了（全デバイスの再生スレッド完了） |
 | `playback_error` | 再生失敗（`error_type` は例外クラス名のみ） |
 
 各イベントは `utterance_id`（発話の相関ID）、`mono_ns`（単調時計）、
@@ -31,7 +32,30 @@
 
 ## Muse側イベント
 
-Muse側で記録する場合は、同じJSON形式（1行1イベント）で次を残してください。
+記録用ヘルパー `muse_metrics.py` を用意しています。メタデータのみを
+JSONLへ追記し、`/reply` 投稿時に `X-Utterance-Id` ヘッダーを付けます。
+トークンは `~/.config/muse-vc/token` から読み、ログには出しません。
+
+```bash
+# 発言取得（muse_fetch を記録し、payloadを標準出力へ）
+python muse_metrics.py fetch --host <PCのTailscale IP> --log muse-metrics.jsonl
+# 生成・TTSなどの節目を記録
+python muse_metrics.py record muse_generate_start --id 7 --log muse-metrics.jsonl
+python muse_metrics.py record muse_generate_done --id 7 --log muse-metrics.jsonl
+python muse_metrics.py record muse_tts_done --id 7 --log muse-metrics.jsonl
+# 返答投稿（X-Utterance-Id 付き、POST開始/完了も記録）
+python muse_metrics.py reply reply.wav --id 7 --host <PCのTailscale IP> --log muse-metrics.jsonl
+```
+
+経路にプロキシが要る場合は `--proxy` または環境変数 `MUSE_VC_PROXY` を
+指定してください。既存の `poll_once.sh` はそのまま使えます（その場合
+`muse_fetch` は記録されず、集計ではPC側 `pending_fetched` が代替になります）。
+
+なお、このヘルパーは記録と投稿の経路を提供するだけです。エージェントの
+実行環境へいつ・どこで組み込むか（取得や生成の節目で呼ぶ等）は、各Claude
+セットアップの運用側で決めてください。
+
+記録するイベントは次のとおりです。
 
 | event | 意味 |
 |---|---|
@@ -39,6 +63,7 @@ Muse側で記録する場合は、同じJSON形式（1行1イベント）で次�
 | `muse_generate_start` / `muse_generate_done` | 応答生成開始 / 完了 |
 | `muse_tts_done` | 音声合成完了 |
 | `muse_reply_post_start` / `muse_reply_post_done` | `/reply` POST開始 / 完了 |
+| `muse_reply_post_error` | `/reply` POST失敗（`error_type` は例外クラス名のみ） |
 
 `source` は `"muse"`、`utterance_id` は取得したitemのものをそのまま使います。
 
@@ -52,7 +77,9 @@ python metrics_summary.py pc.log muse.log
 curl -H "Authorization: Bearer $TOKEN" http://<PCのTailscale IP>:8765/metrics | python metrics_summary.py
 ```
 
-区間ごとに件数・中央値・p90・最大値を出します。プロセスをまたぐ区間は
+区間ごとに件数・中央値・p90（nearest-rank方式）・最大値を出します。
+「TTS完了→PC再生投入」と「発話開始→PC再生投入」は、再生投入時刻までの
+区間で、音声デバイスの出力開始までの遅延は含みません。プロセスをまたぐ区間は
 UTC時刻差のため、PCとClaude側の時計ずれの影響を受ける参考値です。
 
 実機測定の目安は20〜30発話（短い発話／長めの発話、連続発話／間が空く発話を含む）。

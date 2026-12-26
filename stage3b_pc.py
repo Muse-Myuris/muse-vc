@@ -194,7 +194,7 @@ def _play_reply(wav_bytes: bytes, meta: dict | None = None) -> None:
     dur = len(data) / rate
     with STATE.lock:
         STATE.gate_until = time.monotonic() + dur + 0.5
-    METRICS.record("playback_start", meta.get("utterance_id"),
+    METRICS.record("playback_submit", meta.get("utterance_id"),
                    duration_ms=round(dur * 1000))
     print(f"[再生] {dur:.1f}秒 -> device {ARGS.device_index}", flush=True)
     # Also play to the user's headphones so they can hear the Muse.

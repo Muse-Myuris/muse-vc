@@ -11,6 +11,7 @@ since the two clocks may be skewed.
 """
 
 import json
+import math
 import statistics
 import sys
 
@@ -21,8 +22,8 @@ INTERVALS = [
     ("文字起こし完了→Muse取得", "transcribe_done", "muse_fetch", True),
     ("Muse取得→応答生成完了", "muse_fetch", "muse_generate_done", False),
     ("応答生成完了→TTS完了", "muse_generate_done", "muse_tts_done", False),
-    ("TTS完了→PC再生開始", "muse_tts_done", "playback_start", True),
-    ("発話開始→PC再生開始（参考値）", "speech_start", "playback_start", True),
+    ("TTS完了→PC再生投入", "muse_tts_done", "playback_submit", True),
+    ("発話開始→PC再生投入（参考値）", "speech_start", "playback_submit", True),
 ]
 
 # PC-side fetch is an acceptable stand-in when the Muse side did not log.
@@ -66,6 +67,12 @@ def _delta_ms(start: dict, end: dict, cross: bool) -> float | None:
     return None
 
 
+def p90_nearest_rank(sorted_values: list[float]) -> float:
+    """90th percentile by the nearest-rank method (values pre-sorted)."""
+    rank = math.ceil(0.9 * len(sorted_values))
+    return sorted_values[max(0, rank - 1)]
+
+
 def summarize(events: list[dict]) -> list[dict]:
     by_id: dict = {}
     for entry in events:
@@ -88,7 +95,7 @@ def summarize(events: list[dict]) -> list[dict]:
             rows.append({"label": label, "count": 0})
             continue
         values.sort()
-        p90 = values[min(len(values) - 1, int(0.9 * len(values)))]
+        p90 = p90_nearest_rank(values)
         rows.append({
             "label": label,
             "count": len(values),

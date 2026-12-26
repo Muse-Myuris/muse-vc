@@ -2,14 +2,18 @@
 """Tests for latency metrics. Run: python -m unittest test_metrics -v"""
 
 import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
+from unittest import mock
 import urllib.request
 from http.server import ThreadingHTTPServer
 
 import numpy as np
 
 import metrics_summary
+import muse_metrics
 import stage3b_pc
 from metrics import MetricsRecorder
 
@@ -124,6 +128,98 @@ class Stage3bTest(unittest.TestCase):
                 self.assertEqual(json.loads(r.read()), {"ok": True})
         finally:
             server.shutdown()
+
+
+class P90Test(unittest.TestCase):
+    def test_nearest_rank_boundaries(self):
+        # values 1..n; nearest-rank p90 = ceil(0.9*n)-th smallest.
+        cases = {1: 1, 10: 9, 11: 10, 20: 18}
+        for n, expected in cases.items():
+            values = list(range(1, n + 1))
+            self.assertEqual(metrics_summary.p90_nearest_rank(values),
+                             expected, f"n={n}")
+
+
+class FakeResponse:
+    status = 202
+
+    def __init__(self, body=b"{}"):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeOpener:
+    def __init__(self, body=b"{}"):
+        self.body = body
+        self.requests = []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        return FakeResponse(self.body)
+
+
+class MuseMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = str(Path(self.tmp.name) / "muse.jsonl")
+        self.metrics = muse_metrics.MuseMetrics(self.log)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def log_text(self):
+        return Path(self.log).read_text(encoding="utf-8")
+
+    def test_record_metadata_only(self):
+        entry = self.metrics.record("muse_generate_done", 7,
+                                    text="応答本文", token="secret")
+        self.assertEqual(entry["source"], "muse")
+        blob = self.log_text()
+        self.assertNotIn("応答本文", blob)
+        self.assertNotIn("secret", blob)
+        self.assertIn("muse_generate_done", blob)
+
+    def test_unknown_event_dropped(self):
+        self.assertIsNone(self.metrics.record("speech_start", 7))
+        self.assertFalse(Path(self.log).exists())
+
+    def test_post_reply_sets_utterance_header(self):
+        opener = FakeOpener()
+        with mock.patch.object(muse_metrics, "_opener",
+                               return_value=opener):
+            status = muse_metrics.post_reply(
+                b"RIFFfake", 7, "127.0.0.1", 8765, "tok123", self.metrics)
+        self.assertEqual(status, 202)
+        req = opener.requests[0]
+        self.assertEqual(req.get_header("X-utterance-id"), "7")
+        self.assertEqual(req.get_header("Authorization"), "Bearer tok123")
+        blob = self.log_text()
+        self.assertIn("muse_reply_post_start", blob)
+        self.assertIn("muse_reply_post_done", blob)
+        self.assertNotIn("tok123", blob)
+
+    def test_fetch_records_ids_not_text(self):
+        body = json.dumps({"items": [
+            {"id": 3, "utterance_id": 7, "text": "秘密の発言"}]}
+        ).encode("utf-8")
+        opener = FakeOpener(body)
+        with mock.patch.object(muse_metrics, "_opener",
+                               return_value=opener):
+            payload = muse_metrics.fetch_pending(
+                "127.0.0.1", 8765, "tok123", self.metrics)
+        self.assertEqual(payload["items"][0]["utterance_id"], 7)
+        blob = self.log_text()
+        self.assertIn("muse_fetch", blob)
+        self.assertNotIn("秘密の発言", blob)
+        self.assertNotIn("tok123", blob)
 
 
 if __name__ == "__main__":
